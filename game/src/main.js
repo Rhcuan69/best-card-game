@@ -1,203 +1,155 @@
-// Ember Court: boot and the one loop. The game moves between four screens —
-// title, play, paused and over — and the AI takes its turn one card at a time
-// so the player can watch Nix think.
-//
-// ?seed=N fixes the deal. ?shot=title|play|win|loss (with &seed=N) stages that
-// scene instead of running the loop, paints it twice and sets
-// window.__shotReady for a screenshot.
+import { SUITS } from './cards.js';
+import { newDuel, playCard, endPlayerTurn } from './engine.js';
 
-import { BEST_KEY, STEP } from './config.js';
-import { createRandom } from './random.js';
-import {
-  AI,
-  PHASE_OVER,
-  PHASE_PLAY,
-  PHASE_TITLE,
-  createGame,
-  endTurn,
-  playCard,
-  playPlannedCard,
-  planTurn,
-  startGame,
-  YOU,
-} from './state.js';
-import {
-  ACTION_CONFIRM,
-  ACTION_END_TURN,
-  ACTION_MUTE,
-  ACTION_PAUSE,
-  ACTION_PLAY_CARD,
-  ACTION_RESTART,
-  createInput,
-} from './input.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
-import { stageShot } from './shots.js';
-import {
-  damageSound,
-  healSound,
-  isMuted,
-  loseSound,
-  playCardSound,
-  toggleMute,
-  turnSound,
-  winSound,
-} from './audio.js';
+const $ = (id) => document.getElementById(id);
+const shot = new URLSearchParams(location.search).get('shot');
+let state = newDuel(seeded(20261218));
+let soundOn = true;
+let audio = null;
 
-const AI_CARD_DELAY = 0.75;
+function seeded(seed) {
+  let s = seed >>> 0;
+  return () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
+}
 
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
-
-const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const state = createGame(createRandom(seed));
-const renderer = createRenderer(canvas);
-
-function readBest() {
+function tone(freq, dur = 0.12, type = 'sine', gain = 0.05) {
+  if (!soundOn) return;
   try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
-  } catch {
-    return 0;
+    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    const osc = audio.createOscillator();
+    const amp = audio.createGain();
+    osc.type = type; osc.frequency.value = freq;
+    amp.gain.setValueAtTime(gain, audio.currentTime);
+    amp.gain.exponentialRampToValueAtTime(0.0001, audio.currentTime + dur);
+    osc.connect(amp).connect(audio.destination);
+    osc.start(); osc.stop(audio.currentTime + dur);
+  } catch { /* sound is decoration only */ }
+}
+
+function show(id) {
+  for (const s of ['title-screen', 'table-screen', 'end-screen']) {
+    $(s).classList.toggle('hidden', s !== id);
   }
 }
 
-function saveBest(value) {
-  try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off (private windows): the best then lasts this visit only.
-  }
+function cardEl(card, index) {
+  const btn = document.createElement('button');
+  const chained = state.lastSuit === card.suit && (card.kind === 'strike' || card.kind === 'surge');
+  btn.className = `card ${card.suit}${chained ? ' combo' : ''}`;
+  btn.disabled = card.cost > state.energy || Boolean(state.over);
+  btn.setAttribute('aria-label', `${card.name}, cost ${card.cost}, ${card.text}`);
+  btn.innerHTML = `<span class="cost" title="Light cost">${card.cost}</span>
+    <span class="suit">${SUITS[card.suit].label} · ${index + 1}</span>
+    <span class="glyph">${SUITS[card.suit].glyph}</span>
+    <h3>${card.name}</h3><p>${card.text}${chained ? ' Combo ready: +2 damage.' : ''}</p>
+    <span class="power">${card.kind === 'guard' ? `🛡 ${card.power} shield`
+      : card.kind === 'mend' ? `✚ ${card.power} life` : `⚔ ${card.power}${chained ? '+2' : ''} damage`}</span>`;
+  btn.addEventListener('click', () => play(index));
+  return btn;
 }
 
-function runShot(name) {
-  const scene = stageShot(name, state);
-  // A staged frame is a still: clear the transient damage numbers, which
-  // would otherwise sit mid-flight over the life bars.
-  state.floaters.length = 0;
-  let painted = 0;
-  function paint() {
-    renderer.draw(state, scene.screen, { selected: -1, muted: false, best: scene.best });
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
+function render(playedCard = null) {
+  $('round').textContent = state.round;
+  $('score').textContent = state.score;
+  $('opp-life').textContent = state.opp.life;
+  $('you-life').textContent = state.you.life;
+  $('opp-shield').textContent = state.opp.shield;
+  $('you-shield').textContent = state.you.shield;
+  $('opp-deck').textContent = state.opp.deck.length;
+  $('you-deck').textContent = state.you.deck.length;
+  $('energy').textContent = state.energy;
+  $('energy-pips').textContent = '●'.repeat(state.energy) + '○'.repeat(3 - state.energy);
+  $('opp-life-fill').style.width = `${(state.opp.life / 30) * 100}%`;
+  $('you-life-fill').style.width = `${(state.you.life / 30) * 100}%`;
+  $('turn-banner').textContent = state.over ? 'The duel is decided'
+    : state.energy > 0 ? 'Your turn — spend your light' : 'No light left — end your turn';
+
+  const oppHand = $('opp-hand');
+  oppHand.innerHTML = '';
+  for (let i = 0; i < state.opp.hand.length; i += 1) {
+    const back = document.createElement('div');
+    back.className = 'card-back'; back.textContent = '✦';
+    oppHand.appendChild(back);
   }
-  requestAnimationFrame(paint);
+  const hand = $('your-hand');
+  hand.innerHTML = '';
+  state.you.hand.forEach((card, i) => hand.appendChild(cardEl(card, i)));
+
+  $('log').innerHTML = state.log.map((line) => `<div>${line}</div>`).join('');
+  if (playedCard) {
+    $('played-zone').innerHTML = `<div class="played-mini ${playedCard.suit}">
+      <b>${playedCard.power}</b><span>${SUITS[playedCard.suit].glyph}</span>
+      <small>${SUITS[playedCard.suit].label}</small></div>
+      <span class="arena-hint">${playedCard.name} — ${playedCard.text}</span>`;
+  }
+  $('end-turn').disabled = Boolean(state.over);
+  if (state.over) setTimeout(showEnd, shot ? 0 : 900);
 }
 
-function runGame() {
-  const input = createInput(canvas, {
-    screen: () => screen,
-    handSize: () => state.you.hand.length,
-    onAction,
-  });
-  let screen = SCREEN_TITLE;
-  let best = readBest();
-  let selected = -1;
-  let aiClock = 0;
-  let last = performance.now();
-
-  function setStatus(text) {
-    status.textContent = text;
-  }
-
-  function onGameOver() {
-    screen = SCREEN_OVER;
-    if (state.stats.damageDealt > best) {
-      best = state.stats.damageDealt;
-      saveBest(best);
-    }
-    if (state.winner === YOU) winSound();
-    else loseSound();
-    setStatus(state.winner === YOU ? 'Victory! You won the duel.' : 'Defeat. Nix won the duel.');
-  }
-
-  function onAction(action, index) {
-    if (action === ACTION_MUTE) {
-      toggleMute();
-      return;
-    }
-    if (action === ACTION_CONFIRM && screen === SCREEN_TITLE) {
-      startGame(state);
-      screen = SCREEN_PLAY;
-      turnSound();
-      setStatus('Your turn. Play a card or end the turn.');
-      return;
-    }
-    if (action === ACTION_RESTART && screen === SCREEN_OVER) {
-      startGame(state);
-      screen = SCREEN_PLAY;
-      selected = -1;
-      setStatus('A new duel begins. Your turn.');
-      return;
-    }
-    if (action === ACTION_PAUSE) {
-      if (screen === SCREEN_PLAY) screen = SCREEN_PAUSED;
-      else if (screen === SCREEN_PAUSED) screen = SCREEN_PLAY;
-      return;
-    }
-    if (screen !== SCREEN_PLAY || state.phase !== PHASE_PLAY) return;
-    if (action === ACTION_END_TURN) {
-      if (state.active !== YOU) return;
-      selected = -1;
-      endTurn(state);
-      state.aiPlan = planTurn(state, AI, 'best');
-      aiClock = 0;
-      turnSound();
-      setStatus("Nix's turn.");
-      return;
-    }
-    if (action === ACTION_PLAY_CARD) {
-      if (state.active !== YOU || index === undefined) return;
-      const card = state.you.hand[index];
-      if (!card) return;
-      if (card.cost > state.you.mana) {
-        setStatus(`${card.name} costs ${card.cost} mana — you have ${state.you.mana}.`);
-        return;
-      }
-      selected = index;
-      if (playCard(state, YOU, index)) {
-        if (card.kind === 'attack') damageSound();
-        else if (card.kind === 'heal' || card.kind === 'draw') healSound();
-        else playCardSound();
-        selected = -1;
-        if (state.phase === PHASE_OVER) onGameOver();
-        else setStatus(state.log[state.log.length - 1]);
-      }
-    }
-  }
-
-  function frame(now) {
-    const dt = Math.min(0.25, (now - last) / 1000);
-    last = now;
-    if (screen === SCREEN_PLAY && state.phase === PHASE_PLAY) {
-      // Nix plays one planned card per beat, then passes.
-      if (state.active === AI) {
-        aiClock += dt;
-        if (aiClock >= AI_CARD_DELAY) {
-          aiClock = 0;
-          if (!playPlannedCard(state, AI)) {
-            endTurn(state);
-            setStatus('Your turn. Play a card or end the turn.');
-          } else if (state.phase === PHASE_OVER) {
-            onGameOver();
-          }
-        }
-      }
-      for (let i = state.floaters.length - 1; i >= 0; i -= 1) {
-        state.floaters[i].life -= dt;
-        if (state.floaters[i].life <= 0) state.floaters.splice(i, 1);
-      }
-    }
-    renderer.draw(state, screen, { selected, muted: isMuted(), best });
-    requestAnimationFrame(frame);
-  }
-
-  setStatus('Ember Court. Press Enter or click Play to start the duel.');
-  requestAnimationFrame(frame);
-  return input;
+function play(index) {
+  const result = playCard(state, 'you', index);
+  if (!result.ok) { tone(140, 0.1, 'square', 0.03); return; }
+  tone(result.bonus ? 880 : 520, 0.14, 'triangle');
+  if (result.bonus) setTimeout(() => tone(1174, 0.16, 'triangle'), 90);
+  render(result.card);
 }
 
-if (shot) runShot(shot);
-else runGame();
+function endTurn() {
+  if (state.over) return;
+  $('turn-banner').textContent = 'The Keeper answers…';
+  const played = endPlayerTurn(state);
+  tone(330, 0.16, 'sawtooth', 0.03);
+  document.querySelector('.player').classList.add('shake');
+  setTimeout(() => document.querySelector('.player').classList.remove('shake'), 450);
+  render(played[played.length - 1] || null);
+}
+
+function showEnd() {
+  const win = state.over === 'win';
+  $('end-eyebrow').textContent = win ? 'THE NINTH LANTERN BOWS TO YOU' : 'THE LANTERNS GO DARK';
+  $('end-title').textContent = win ? 'Victory!' : 'Defeat';
+  $('end-text').textContent = win
+    ? `You outshone the Keeper with ${state.you.life} life to spare. The harbour lights are yours tonight.`
+    : 'The Keeper keeps the ninth lantern — this time. Shuffle up and challenge the dark again.';
+  $('end-score').textContent = state.score;
+  $('end-rounds').textContent = state.round;
+  $('end-best').textContent = state.bestCombo;
+  show('end-screen');
+  tone(win ? 784 : 196, 0.35, 'triangle', 0.06);
+}
+
+function start() {
+  state = newDuel();
+  $('played-zone').innerHTML = '<span class="arena-hint">Play a card — matching the last suit adds +2 combo damage</span>';
+  show('table-screen');
+  render();
+  tone(659, 0.15, 'triangle');
+}
+
+$('start-btn').addEventListener('click', start);
+$('again-btn').addEventListener('click', start);
+$('end-turn').addEventListener('click', endTurn);
+$('sound-btn').addEventListener('click', () => {
+  soundOn = !soundOn;
+  $('sound-btn').textContent = soundOn ? '♪ On' : '♪ Off';
+});
+document.addEventListener('keydown', (event) => {
+  if (event.key >= '1' && event.key <= '7') play(Number(event.key) - 1);
+  else if (event.key === 'Enter' && !$('table-screen').classList.contains('hidden')) endTurn();
+  else if (event.key.toLowerCase() === 'r') start();
+});
+
+// Screenshot states: real renders of this same code, seeded for a lively table.
+if (shot === 'play') {
+  state.you.life = 24; state.opp.life = 19; state.you.shield = 6; state.opp.shield = 4;
+  state.round = 4; state.score = 460; state.energy = 2; state.lastSuit = state.you.hand[0].suit;
+  state.log = ['You play a combo — the lanterns flare +2!', 'Keeper raises a shield of 4.',
+    'Round 4 — light refills, shields fade by half.'];
+  show('table-screen'); render(state.you.hand[0]);
+} else if (shot === 'win' || shot === 'loss') {
+  state.over = shot; state.score = shot === 'win' ? 1240 : 380;
+  state.round = 7; state.bestCombo = 3; state.you.life = shot === 'win' ? 14 : 0;
+  showEnd();
+} else {
+  show('title-screen');
+}
